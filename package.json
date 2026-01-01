@@ -1,0 +1,22 @@
+{
+  "name": "brochure-bot",
+  "version": "1.0.0",
+  "description": "Telegram bot for managing brochure stock",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "keywords": [
+    "telegram",
+    "bot"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^16.3.1",
+    "googleapis": "^169.0.0",
+    "node-telegram-bot-api": "^0.64.0"
+  }
+}
