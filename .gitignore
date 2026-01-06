@@ -77,3 +77,5 @@ coverage/
 
 # Yarn Integrity file
 .yarn-integrity
+*.json
+!package.json

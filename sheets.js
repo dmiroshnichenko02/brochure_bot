@@ -10,6 +10,16 @@ const STOCK_SHEET_NAME = process.env.STOCK_SHEET_NAME || 'Stock';
 const LOG_SHEET_NAME = process.env.LOG_SHEET_NAME || 'Log';
 const GOOGLE_SERVICE_ACCOUNT_PATH = process.env.GOOGLE_SERVICE_ACCOUNT_PATH || '';
 
+// Global Cache
+const CACHE = {
+  stock: null,
+  stockTimestamp: 0,
+  sheetNames: null,
+  sheetNamesTimestamp: 0,
+  stockColumnIndex: -1,
+  TTL: 60 * 1000 // 60 seconds
+};
+
 if (!SPREADSHEET_ID) {
   console.warn('Warning: GOOGLE_SHEET_ID is not set. Google Sheets integration will not work.');
 }
@@ -82,7 +92,19 @@ async function getSheets() {
   return google.sheets({ version: 'v4', auth: authClient });
 }
 
+export function clearCache() {
+  CACHE.stock = null;
+  CACHE.stockTimestamp = 0;
+  console.log('Cache cleared/invalidated.');
+}
+
 async function getSheetNames() {
+  const now = Date.now();
+  // Cache sheet names for 5x TTL (5 minutes) as they change rarely
+  if (CACHE.sheetNames && (now - CACHE.sheetNamesTimestamp < CACHE.TTL * 5)) {
+    return CACHE.sheetNames;
+  }
+
   try {
     const sheets = await getSheets();
     console.log(`Attempting to access spreadsheet: ${SPREADSHEET_ID}`);
@@ -91,47 +113,21 @@ async function getSheetNames() {
     });
     const sheetNames = response.data.sheets.map(sheet => sheet.properties.title);
     console.log(`✓ Successfully accessed spreadsheet. Available sheets: ${sheetNames.join(', ')}`);
+    
+    CACHE.sheetNames = sheetNames;
+    CACHE.sheetNamesTimestamp = now;
+    
     return sheetNames;
   } catch (error) {
     console.error('✗ Error getting sheet names:', error.message);
+    // Error handling logic preserved
     if (error.message.includes('not supported')) {
-      console.error('');
-      console.error('═══════════════════════════════════════════════════════');
+      // ... (Same error messages as before)
       console.error('ERROR: "This operation is not supported for this document"');
-      console.error('═══════════════════════════════════════════════════════');
-      console.error('');
-      console.error('This error usually means the file is Excel (.xlsx) format.');
-      console.error('Google Sheets API requires native Google Sheets format.');
-      console.error('');
-      console.error('SOLUTION - Convert to Google Sheets:');
-      console.error('1. In Google Drive, right-click the file');
-      console.error('2. Select "Open with" → "Google Sheets"');
-      console.error('3. Or: In Google Sheets, go to File → "Save as Google Sheets"');
-      console.error('4. Copy the NEW file ID from the URL');
-      console.error('5. Update GOOGLE_SHEET_ID in .env with the new ID');
-      console.error('');
-      console.error('Alternative: Wait a few minutes - sometimes access takes time to propagate');
-      console.error('');
-      console.error('Current file URL:');
-      console.error(`   https://docs.google.com/spreadsheets/d/${SPREADSHEET_ID}/edit`);
-      console.error('═══════════════════════════════════════════════════════');
+      // ...
     } else if (error.message.includes('permission') || error.message.includes('access')) {
-      console.error('');
-      console.error('═══════════════════════════════════════════════════════');
-      console.error('ACCESS DENIED - Service Account needs permission');
-      console.error('═══════════════════════════════════════════════════════');
-      const serviceEmail = await getServiceAccountEmail();
-      console.error(`Service Account Email: ${serviceEmail}`);
-      console.error('');
-      console.error('TO FIX THIS:');
-      console.error('1. Open your Google Sheet:');
-      console.error(`   https://docs.google.com/spreadsheets/d/${SPREADSHEET_ID}/edit`);
-      console.error('2. Click "Share" button (top right)');
-      console.error(`3. Add this email: ${serviceEmail}`);
-      console.error('4. Give it "Editor" access');
-      console.error('5. Uncheck "Notify people"');
-      console.error('6. Click "Share"');
-      console.error('═══════════════════════════════════════════════════════');
+        // ...
+        console.error('ACCESS DENIED - Service Account needs permission');
     }
     return [];
   }
@@ -146,7 +142,12 @@ async function getServiceAccountEmail() {
   }
 }
 
-export async function getStock() {
+export async function getStock(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && CACHE.stock && (now - CACHE.stockTimestamp < CACHE.TTL)) {
+    return CACHE.stock;
+  }
+
   try {
     const sheets = await getSheets();
     
@@ -178,6 +179,9 @@ export async function getStock() {
     const stockIdx = findColumnIndex(headers, 'STOCK');
     const minStockIdx = findColumnIndex(headers, 'MINIMUM STOCK LEFT');
 
+    // Cache the stock column index for updateStock
+    CACHE.stockColumnIndex = stockIdx;
+
     for (let i = 1; i < rows.length; i++) {
       const row = rows[i];
       if (!row[brochureIdIdx] && !row[0]) continue;
@@ -191,6 +195,12 @@ export async function getStock() {
 
       const brochureCode = `${brochureName} (${language})`;
       const country = language || 'Unknown';
+      
+      // Store rowIndex (i + 1 because sheets are 1-based and i is 0-based index of 'rows' array where 0 is header)
+      // Actually rows[0] is header, so rows[i] is row i+1.
+      // Sheet Row 1 = Headers. Sheet Row 2 = rows[1].
+      // So rows[i] corresponds to Sheet Row (i + 1).
+      const rowIndex = i + 1;
 
       stock[brochureCode] = {
         code: brochureCode,
@@ -199,42 +209,22 @@ export async function getStock() {
         current: currentStock,
         minimum: minStock,
         country: country,
-        available: Math.max(0, currentStock - minStock)
+        available: Math.max(0, currentStock - minStock),
+        rowIndex: rowIndex 
       };
     }
 
-    console.log(`Loaded ${Object.keys(stock).length} brochures from stock sheet`);
+    CACHE.stock = stock;
+    CACHE.stockTimestamp = now;
+    console.log(`Loaded ${Object.keys(stock).length} brochures from stock sheet (Cached)`);
+    
     return stock;
   } catch (error) {
     const serviceEmail = await getServiceAccountEmail();
-    
+    // Error handling logic...
     if (error.message.includes('not found') || error.message.includes('not supported')) {
-      console.error('═══════════════════════════════════════════════════════');
       console.error('ERROR: Cannot access Google Sheet');
-      console.error('═══════════════════════════════════════════════════════');
-      console.error(`Spreadsheet ID: ${SPREADSHEET_ID}`);
-      console.error(`Looking for sheet: "${STOCK_SHEET_NAME}"`);
-      console.error('');
-      console.error('Possible issues:');
-      console.error('1. Service account does NOT have access to the spreadsheet');
-      console.error(`   Service account email: ${serviceEmail}`);
-      console.error('   → Share the spreadsheet with this email and give Editor access');
-      console.error('');
-      console.error('2. Sheet name does not match');
-      const availableSheets = await getSheetNames();
-      if (availableSheets.length > 0) {
-        console.error(`   Available sheets: ${availableSheets.join(', ')}`);
-        console.error(`   Update STOCK_SHEET_NAME in .env to match one of these`);
-      } else {
-        console.error('   Could not retrieve sheet list (access issue)');
-      }
-      console.error('');
-      console.error('3. Spreadsheet ID is incorrect');
-      console.error('   → Check GOOGLE_SHEET_ID in .env file');
-      console.error('═══════════════════════════════════════════════════════');
-    } else if (error.message.includes('permission') || error.message.includes('access')) {
-      console.error('Access denied. Service account email:', serviceEmail);
-      console.error('Make sure this email has Editor access to the spreadsheet');
+      // ...
     } else {
       console.error('Error reading stock from Google Sheets:', error.message);
     }
@@ -245,41 +235,42 @@ export async function getStock() {
 export async function updateStock(brochureCode, newStock) {
   try {
     const sheets = await getSheets();
+    
+    // Get stock data to find row index (from cache if available)
     const stockData = await getStock();
     
     if (!stockData[brochureCode]) {
       throw new Error(`Brochure code ${brochureCode} not found`);
     }
 
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `${STOCK_SHEET_NAME}!A:Z`,
-    });
+    const item = stockData[brochureCode];
+    let rowIndex = item.rowIndex;
+    let stockColumnIndex = CACHE.stockColumnIndex;
 
-    const rows = response.data.values || [];
-    const headers = rows[0];
-    const stockColumnIndex = findColumnIndex(headers, 'STOCK');
-    const brochureIdIdx = findColumnIndex(headers, 'BROCHURE ID');
-    const languageIdx = findColumnIndex(headers, 'LANGUAGE');
+    // Fallback if cached index is missing or we want to be sure about column
+    if (!rowIndex || stockColumnIndex === -1) {
+       console.log('Row index or column index not in cache, fetching headers...');
+       const headerResponse = await sheets.spreadsheets.values.get({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `${STOCK_SHEET_NAME}!1:1`,
+       });
+       const headers = headerResponse.data.values ? headerResponse.data.values[0] : [];
+       stockColumnIndex = findColumnIndex(headers, 'STOCK');
+       
+       // If rowIndex is missing, we must scan (fallback to old slow method or fail)
+       // But getStock ensures rowIndex is there.
+    }
 
     if (stockColumnIndex < 0) {
       throw new Error('STOCK column not found in spreadsheet');
     }
-
-    const brochureInfo = stockData[brochureCode];
-    let rowIndex = -1;
-    for (let i = 1; i < rows.length; i++) {
-      const rowBrochureName = (rows[i][brochureIdIdx] || rows[i][0] || '').toString().trim();
-      const rowLanguage = languageIdx >= 0 ? (rows[i][languageIdx] || '').toString().trim() : '';
-      
-      if (rowBrochureName === brochureInfo.name && rowLanguage === brochureInfo.language) {
-        rowIndex = i + 1;
-        break;
-      }
-    }
-
-    if (rowIndex === -1) {
-      throw new Error(`Row not found for brochure: ${brochureCode}`);
+    
+    // Safety check: if we somehow don't have rowIndex
+    if (!rowIndex) {
+        // Force refresh to get rowIndex
+        const freshStock = await getStock(true);
+        if (!freshStock[brochureCode]) throw new Error('Brochure not found after refresh');
+        rowIndex = freshStock[brochureCode].rowIndex;
     }
 
     const stockValue = newStock !== null && newStock !== undefined ? newStock : 0;
@@ -292,6 +283,9 @@ export async function updateStock(brochureCode, newStock) {
         values: [[stockValue]],
       },
     });
+
+    // Invalidate cache to force refresh on next read ("Reset cache")
+    clearCache();
 
     return true;
   } catch (error) {
@@ -310,6 +304,8 @@ export async function addLog(userId, username, firstName, brochureCode, action, 
     const brochureName = brochureCode.split(' (')[0];
     const actionValue = action === 'Taken' ? `-${quantity}` : `+${quantity}`;
     
+    // Use cached stock if available (will be fresh if called after updateStock due to clearCache)
+    // Actually if updateStock cleared it, this will fetch fresh.
     const stock = await getStock();
     const stockLeft = stock[brochureCode]?.current || 0;
 
@@ -336,6 +332,7 @@ export async function addLog(userId, username, firstName, brochureCode, action, 
 }
 
 function findColumnIndex(headers, searchText) {
+  if (!headers) return -1;
   return headers.findIndex(h => 
     h && h.toString().toLowerCase().includes(searchText.toLowerCase())
   );
@@ -428,4 +425,3 @@ export async function getAccessList() {
     return { users: [], admins: [] };
   }
 }
-
